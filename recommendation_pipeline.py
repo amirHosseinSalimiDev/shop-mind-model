@@ -1,5 +1,7 @@
 from pathlib import Path
 import json
+import os
+from collections import Counter
 
 import numpy as np
 import pandas as pd
@@ -14,8 +16,14 @@ import tensorflow as tf
 # Configuration
 # ============================================================
 
-DATA_DIR = Path(r"C:\Users\AmirHossein\Desktop\model-test-data")
-OUTPUT_DIR = Path(r"C:\Users\AmirHossein\Desktop\shop-mind-model")
+DATA_DIR = Path(os.environ.get(
+    "SHOPMIND_DATA_DIR",
+    r"C:\Users\AmirHossein\Desktop\model-test-data\synthetic-shopmind",
+))
+OUTPUT_DIR = Path(os.environ.get(
+    "SHOPMIND_OUTPUT_DIR",
+    r"C:\Users\AmirHossein\Desktop\shop-mind-model",
+))
 
 PRODUCTS_FILE = DATA_DIR / "shopmind_db-query-products.csv"
 USERS_FILE = DATA_DIR / "shopmind_db-query-results-users.csv"
@@ -27,7 +35,8 @@ TOP_K = 5
 RANDOM_SEED = 42
 
 np.random.seed(RANDOM_SEED)
-tf.random.set_seed(RANDOM_SEED)
+tf.keras.utils.set_random_seed(RANDOM_SEED)
+tf.config.experimental.enable_op_determinism()
 
 
 # ============================================================
@@ -212,6 +221,9 @@ def clean_data(products, users, orders, order_items):
 
     products["stock"] = products["stock"].fillna(0)
 
+    # Keep positional indices aligned with the feature-matrix rows.
+    products = products.reset_index(drop=True)
+
     print(f"Completed orders: {len(orders)}")
 
     return products, users, orders, order_items
@@ -346,22 +358,43 @@ def build_product_features(products):
         max_value = values.max()
 
         if max_value == min_value:
-            return np.zeros_like(values)
+            scaled = np.zeros_like(values)
+        else:
+            scaled = (
+                (values - min_value)
+                / (max_value - min_value)
+            )
 
-        return (
-            (values - min_value)
-            / (max_value - min_value)
-        )
+        return scaled, {
+            "min": float(min_value),
+            "max": float(max_value),
+            "constant_feature_uses_zero": bool(max_value == min_value),
+        }
 
-    price_feature = min_max(log_price)
+    price_feature, price_scaling = min_max(log_price)
 
-    rating_feature = min_max(
+    rating_feature, rating_scaling = min_max(
         products["rating"]
     )
 
-    discount_feature = min_max(
+    discount_feature, discount_scaling = min_max(
         products["discountPercentage"]
     )
+
+    numeric_preprocessing = {
+        "price": {
+            "transform": "log1p(max(price, 0))",
+            "min_max": price_scaling,
+        },
+        "rating": {
+            "transform": "identity",
+            "min_max": rating_scaling,
+        },
+        "discount": {
+            "transform": "identity",
+            "min_max": discount_scaling,
+        },
+    }
 
     numeric_features = np.column_stack([
         price_feature,
@@ -414,7 +447,8 @@ def build_product_features(products):
     return (
         products,
         feature_matrix,
-        feature_names
+        feature_names,
+        numeric_preprocessing,
     )
 
 
@@ -425,7 +459,8 @@ def build_product_features(products):
 def build_purchase_history(
     users,
     orders,
-    order_items
+    order_items,
+    products=None,
 ):
 
     print_section("4. Building purchase history")
@@ -464,6 +499,18 @@ def build_purchase_history(
         ]
     ]
 
+    # Keep malformed order-item references out of profiles and metrics.
+    if products is not None:
+        known_product_ids = set(products["id"].astype(int))
+        invalid_product_rows = ~purchases["productId"].astype(int).isin(
+            known_product_ids
+        )
+        print(
+            f"Order items with unknown product IDs ignored: "
+            f"{int(invalid_product_rows.sum())}"
+        )
+        purchases = purchases.loc[~invalid_product_rows].copy()
+
     print(
         f"Purchase interactions: {len(purchases)}"
     )
@@ -478,7 +525,7 @@ def build_purchase_history(
         f"{purchases['productId'].nunique()}"
     )
 
-    return purchases
+    return purchases.reset_index(drop=True)
 
 
 # ============================================================
@@ -569,6 +616,37 @@ def build_user_profiles(
     return user_profiles
 
 
+def build_profile_from_purchase_rows(
+    purchase_rows,
+    product_id_to_index,
+    product_features,
+):
+    """Build one normalized profile from only the supplied purchase rows."""
+    weighted_vectors = []
+    weights = []
+
+    for row in purchase_rows.itertuples(index=False):
+        product_id = int(row.productId)
+        if product_id not in product_id_to_index:
+            continue
+
+        quantity = max(float(row.quantity), 1.0)
+        weight = np.log1p(quantity)
+        weighted_vectors.append(
+            product_features[product_id_to_index[product_id]] * weight
+        )
+        weights.append(weight)
+
+    if not weighted_vectors:
+        return None
+
+    profile = np.sum(weighted_vectors, axis=0) / np.sum(weights)
+    norm = np.linalg.norm(profile)
+    if norm > 0:
+        profile = profile / norm
+    return profile.astype(np.float32)
+
+
 # ============================================================
 # 7. Baseline Recommendation
 # ============================================================
@@ -581,12 +659,6 @@ def recommend_baseline(
     user_profiles,
     top_k=5
 ):
-
-    if user_id not in user_profiles:
-        return pd.DataFrame()
-
-    profile = user_profiles[user_id]
-
     purchased_ids = set(
         purchases.loc[
             purchases["userId"] == user_id,
@@ -613,24 +685,33 @@ def recommend_baseline(
     if not candidate_indices:
         return pd.DataFrame()
 
-    candidate_features = product_features[
-        candidate_indices
-    ]
-
-    scores = cosine_similarity(
-        profile.reshape(1, -1),
-        candidate_features
-    )[0]
-
     result = products.iloc[
         candidate_indices
     ].copy()
 
-    result["score"] = scores
+    if user_id not in user_profiles:
+        # No completed-purchase profile: use a transparent, non-personalized
+        # fallback based only on completed-purchase counts.
+        purchase_counts = purchases.groupby("productId")["quantity"].sum()
+        result["score"] = result["id"].map(
+            lambda product_id: float(purchase_counts.get(int(product_id), 0))
+        )
+        maximum = float(result["score"].max()) if not result.empty else 0.0
+        if maximum > 0:
+            result["score"] = result["score"] / maximum
+        result["score_type"] = "normalized_purchase_popularity"
+    else:
+        profile = user_profiles[user_id]
+        candidate_features = product_features[candidate_indices]
+        result["score"] = cosine_similarity(
+            profile.reshape(1, -1),
+            candidate_features
+        )[0]
+        result["score_type"] = "cosine_similarity"
 
     result = result.sort_values(
-        "score",
-        ascending=False
+        ["score", "id"],
+        ascending=[False, True]
     )
 
     return result.head(top_k)
@@ -670,271 +751,321 @@ def evaluate_baseline(
 
         for _, product in recommendations.iterrows():
 
+            score_type = product.get("score_type", "cosine_similarity")
+
             print(
                 f"  Product {int(product['id'])} | "
                 f"{product['title']} | "
-                f"score={product['score']:.4f}"
+                f"{score_type}={product['score']:.4f}"
             )
 
 
 # ============================================================
-# 9. Build ML Dataset
+# 9. User-disjoint, leakage-free training/evaluation data
 # ============================================================
 
-def build_ml_dataset(
+def split_eligible_users(products, purchases):
+    known_product_ids = set(products["id"].astype(int))
+    eligible = []
+    for user_id, rows in purchases.groupby("userId"):
+        distinct = set(rows["productId"].astype(int)) & known_product_ids
+        if len(distinct) >= 2:
+            eligible.append(int(user_id))
+
+    rng = np.random.default_rng(RANDOM_SEED)
+    eligible = np.asarray(sorted(eligible), dtype=np.int64)
+    rng.shuffle(eligible)
+
+    if len(eligible) < 3:
+        raise ValueError(
+            "At least three users with two distinct completed purchases "
+            "are required for a user-disjoint train/validation/test split."
+        )
+
+    test_count = max(1, int(round(len(eligible) * 0.15)))
+    validation_count = max(1, int(round(len(eligible) * 0.15)))
+    train_count = len(eligible) - test_count - validation_count
+    if train_count < 1:
+        raise ValueError("Not enough eligible users for three disjoint splits.")
+
+    train = set(map(int, eligible[:train_count]))
+    validation = set(map(int, eligible[train_count:train_count + validation_count]))
+    test = set(map(int, eligible[train_count + validation_count:]))
+    return train, validation, test, len(eligible)
+
+
+def build_pair_dataset(
+    user_ids,
     products,
     product_features,
     purchases,
-    user_profiles
+    negative_ratio=2,
+    seed=RANDOM_SEED,
 ):
-
-    print_section("7. Building ML dataset")
-
+    """Create positive/negative pairs with the target removed from its profile."""
     product_id_to_index = {
         int(product_id): index
-        for index, product_id
-        in enumerate(products["id"])
+        for index, product_id in enumerate(products["id"])
     }
-
+    available_ids = set(
+        products.loc[products["stock"] > 0, "id"].astype(int)
+    )
+    rng = np.random.default_rng(seed)
     X = []
     y = []
+    users_with_pairs = set()
 
-    rng = np.random.default_rng(
-        RANDOM_SEED
-    )
-
-    all_product_ids = set(
-        products["id"].astype(int)
-    )
-
-    for user_id, user_vector in user_profiles.items():
-
-        purchased_ids = set(
-            purchases.loc[
-                purchases["userId"] == user_id,
-                "productId"
-            ].astype(int)
-        )
-
-        # ----------------------------------------------------
-        # Positive samples
-        # ----------------------------------------------------
-
-        for product_id in purchased_ids:
-
-            if product_id not in product_id_to_index:
-                continue
-
-            product_index = product_id_to_index[
-                product_id
-            ]
-
-            product_vector = product_features[
-                product_index
-            ]
-
-            combined = np.concatenate([
-                user_vector,
-                product_vector
-            ])
-
-            X.append(combined)
-            y.append(1.0)
-
-        # ----------------------------------------------------
-        # Negative samples
-        # ----------------------------------------------------
-
-        negative_ids = list(
-            all_product_ids - purchased_ids
-        )
-
-        # Number of negatives approximately equal
-        # to number of positive examples.
-        number_of_negatives = min(
-            len(negative_ids),
-            max(len(purchased_ids) * 2, 1)
-        )
-
-        if number_of_negatives == 0:
+    for user_id in sorted(user_ids):
+        user_rows = purchases[purchases["userId"].astype(int) == int(user_id)]
+        purchased_ids = set(user_rows["productId"].astype(int)) & set(product_id_to_index)
+        if len(purchased_ids) < 2:
+            continue
+        negative_pool = sorted(available_ids - purchased_ids)
+        if not negative_pool:
             continue
 
-        sampled_negative_ids = rng.choice(
-            negative_ids,
-            size=number_of_negatives,
-            replace=False
-        )
-
-        for product_id in sampled_negative_ids:
-
-            product_index = product_id_to_index[
-                int(product_id)
+        for target_id in sorted(purchased_ids):
+            if target_id not in available_ids:
+                continue
+            profile_rows = user_rows[
+                user_rows["productId"].astype(int) != target_id
             ]
+            profile = build_profile_from_purchase_rows(
+                profile_rows,
+                product_id_to_index,
+                product_features,
+            )
+            if profile is None:
+                continue
 
-            product_vector = product_features[
-                product_index
-            ]
+            target_vector = product_features[product_id_to_index[target_id]]
+            X.append(np.concatenate([profile, target_vector]))
+            y.append(1.0)
+            users_with_pairs.add(int(user_id))
 
-            combined = np.concatenate([
-                user_vector,
-                product_vector
-            ])
+            sample_size = min(
+                len(negative_pool),
+                max(1, negative_ratio),
+            )
+            sampled = rng.choice(
+                negative_pool,
+                size=sample_size,
+                replace=False,
+            )
+            for negative_id in sampled:
+                negative_vector = product_features[
+                    product_id_to_index[int(negative_id)]
+                ]
+                X.append(np.concatenate([profile, negative_vector]))
+                y.append(0.0)
 
-            X.append(combined)
-            y.append(0.0)
+    if not X:
+        raise ValueError("No positive/negative pairs could be built for this split.")
 
-    X = np.asarray(
-        X,
-        dtype=np.float32
-    )
-
-    y = np.asarray(
-        y,
-        dtype=np.float32
-    )
-
-    print(f"X shape: {X.shape}")
-    print(f"y shape: {y.shape}")
-
-    print(
-        f"Positive samples: {np.sum(y == 1)}"
-    )
-
-    print(
-        f"Negative samples: {np.sum(y == 0)}"
-    )
-
-    return X, y
+    X = np.asarray(X, dtype=np.float32)
+    y = np.asarray(y, dtype=np.float32)
+    return X, y, {
+        "pair_count": int(len(y)),
+        "positive_count": int(np.sum(y == 1)),
+        "negative_count": int(np.sum(y == 0)),
+        "users_with_pairs": int(len(users_with_pairs)),
+    }
 
 
 # ============================================================
-# 10. Build small neural network
+# 10. Compact regularized neural network
 # ============================================================
 
 def build_model(input_dimension):
-
-    print_section("8. Building neural network")
-
+    print_section("8. Building compact neural network")
+    regularizer = tf.keras.regularizers.l2(1e-4)
     model = tf.keras.Sequential([
-        tf.keras.layers.Input(
-            shape=(input_dimension,)
-        ),
-
+        tf.keras.layers.Input(shape=(input_dimension,)),
         tf.keras.layers.Dense(
-            64,
-            activation="relu"
+            32, activation="relu", kernel_regularizer=regularizer
         ),
-
-        tf.keras.layers.Dropout(
-            0.2
-        ),
-
+        tf.keras.layers.Dropout(0.25),
         tf.keras.layers.Dense(
-            32,
-            activation="relu"
+            16, activation="relu", kernel_regularizer=regularizer
         ),
-
-        tf.keras.layers.Dense(
-            1,
-            activation="sigmoid"
-        )
+        tf.keras.layers.Dense(1, activation="sigmoid"),
     ])
-
     model.compile(
-        optimizer=tf.keras.optimizers.Adam(
-            learning_rate=0.001
-        ),
-
+        optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
         loss="binary_crossentropy",
-
         metrics=[
-            tf.keras.metrics.BinaryAccuracy(
-                name="accuracy"
-            ),
-
-            tf.keras.metrics.AUC(
-                name="auc"
-            )
-        ]
+            tf.keras.metrics.BinaryAccuracy(name="accuracy"),
+            tf.keras.metrics.AUC(name="auc"),
+        ],
     )
-
     model.summary()
-
     return model
 
 
 # ============================================================
-# 11. Train model
+# 11. Train with user-disjoint validation and early stopping
 # ============================================================
 
-def train_model(model, X, y):
-
-    print_section("9. Training model")
-
-    # Because dataset is very small, keep validation small.
+def train_model(model, X_train, y_train, X_validation, y_validation):
+    print_section("9. Training with held-out validation users")
+    callback = tf.keras.callbacks.EarlyStopping(
+        monitor="val_loss",
+        patience=8,
+        min_delta=0.0005,
+        restore_best_weights=True,
+    )
     history = model.fit(
-        X,
-        y,
-        epochs=50,
-        batch_size=16,
-        validation_split=0.2,
+        X_train,
+        y_train,
+        validation_data=(X_validation, y_validation),
+        epochs=80,
+        batch_size=32,
         shuffle=True,
-        verbose=1
+        callbacks=[callback],
+        verbose=1,
     )
-
-    return history
-
-
-# ============================================================
-# 12. Save model
-# ============================================================
-
-def save_model(
-    model,
-    feature_names
-):
-
-    print_section("10. Saving model")
-
-    keras_path = (
-        OUTPUT_DIR /
-        "recommendation_model.keras"
-    )
-
-    model.save(
-        keras_path
-    )
-
-    feature_metadata = {
-        "feature_dimension": len(feature_names),
-        "feature_names": feature_names
+    best_epoch = int(np.argmin(history.history["val_loss"]) + 1)
+    return {
+        "epochs_run": int(len(history.history["loss"])),
+        "best_epoch": best_epoch,
+        "best_validation_loss": float(np.min(history.history["val_loss"])),
+        "best_validation_auc": float(history.history["val_auc"][best_epoch - 1]),
+        "best_validation_accuracy": float(
+            history.history["val_accuracy"][best_epoch - 1]
+        ),
     }
 
-    metadata_path = (
-        OUTPUT_DIR /
-        "feature_metadata.json"
-    )
 
-    with open(
-        metadata_path,
-        "w",
-        encoding="utf-8"
-    ) as file:
-
-        json.dump(
-            feature_metadata,
-            file,
-            indent=2,
-            ensure_ascii=False
+def metric_summary(ranks):
+    ranks = np.asarray(ranks, dtype=np.int64)
+    if ranks.size == 0:
+        return {"folds": 0}
+    summary = {"folds": int(ranks.size)}
+    for k in (5, 10):
+        summary[f"hit_rate_at_{k}"] = float(np.mean(ranks <= k))
+        summary[f"ndcg_at_{k}"] = float(
+            np.mean(np.where(ranks <= k, 1.0 / np.log2(ranks + 1), 0.0))
         )
+    summary["mrr"] = float(np.mean(1.0 / ranks))
+    summary["median_rank"] = float(np.median(ranks))
+    return summary
 
-    print(
-        f"Model saved to: {keras_path}"
-    )
 
-    print(
-        f"Metadata saved to: {metadata_path}"
-    )
+def evaluate_test_rankings(
+    test_user_ids,
+    train_user_ids,
+    products,
+    product_features,
+    purchases,
+    model,
+):
+    """Evaluate on unseen users, rebuilding each profile without its target."""
+    product_id_to_index = {
+        int(product_id): index
+        for index, product_id in enumerate(products["id"])
+    }
+    available = products[products["stock"] > 0].copy()
+    available_ids = set(available["id"].astype(int))
+    train_purchases = purchases[
+        purchases["userId"].astype(int).isin(train_user_ids)
+    ]
+    popularity = Counter()
+    for row in train_purchases.itertuples(index=False):
+        popularity[int(row.productId)] += max(int(row.quantity), 0)
+
+    ranks = {"content": [], "neural": [], "popularity": []}
+    evaluated_users = set()
+    out_of_stock_targets = 0
+
+    for user_id in sorted(test_user_ids):
+        rows = purchases[purchases["userId"].astype(int) == int(user_id)]
+        purchased_ids = set(rows["productId"].astype(int)) & set(product_id_to_index)
+        if len(purchased_ids) < 2:
+            continue
+
+        for target_id in sorted(purchased_ids):
+            if target_id not in available_ids:
+                out_of_stock_targets += 1
+                continue
+
+            profile_rows = rows[rows["productId"].astype(int) != target_id]
+            profile = build_profile_from_purchase_rows(
+                profile_rows,
+                product_id_to_index,
+                product_features,
+            )
+            if profile is None:
+                continue
+
+            already_bought = purchased_ids - {target_id}
+            candidate_ids = sorted(available_ids - already_bought)
+            candidate_indices = [product_id_to_index[pid] for pid in candidate_ids]
+            candidate_vectors = product_features[candidate_indices]
+
+            content_scores = cosine_similarity(
+                profile.reshape(1, -1), candidate_vectors
+            )[0]
+            content_order = np.lexsort((candidate_ids, -content_scores))
+            content_ranked = [candidate_ids[i] for i in content_order]
+            ranks["content"].append(content_ranked.index(target_id) + 1)
+
+            pair_inputs = np.concatenate(
+                [np.repeat(profile.reshape(1, -1), len(candidate_ids), axis=0), candidate_vectors],
+                axis=1,
+            ).astype(np.float32)
+            neural_scores = model(pair_inputs, training=False).numpy().reshape(-1)
+            neural_order = np.lexsort((candidate_ids, -neural_scores))
+            neural_ranked = [candidate_ids[i] for i in neural_order]
+            ranks["neural"].append(neural_ranked.index(target_id) + 1)
+
+            pop_scores = np.asarray(
+                [popularity.get(pid, 0) for pid in candidate_ids], dtype=np.int64
+            )
+            pop_order = np.lexsort((candidate_ids, -pop_scores))
+            pop_ranked = [candidate_ids[i] for i in pop_order]
+            ranks["popularity"].append(pop_ranked.index(target_id) + 1)
+            evaluated_users.add(int(user_id))
+
+    return {
+        "test_users_with_evaluable_profiles": len(evaluated_users),
+        "out_of_stock_holdout_targets": out_of_stock_targets,
+        "metrics": {
+            name: metric_summary(values) for name, values in ranks.items()
+        },
+    }
+
+
+# ============================================================
+# 12. Save model, feature contract, and evaluation report
+# ============================================================
+
+def save_model(model, feature_names, numeric_preprocessing, run_summary):
+    print_section("10. Saving model and evaluation")
+    keras_path = OUTPUT_DIR / "recommendation_model.keras"
+    model.save(keras_path)
+
+    product_dimension = len(feature_names)
+    feature_metadata = {
+        "feature_dimension": product_dimension,
+        "feature_names": feature_names,
+        "model_input_dimension": product_dimension * 2,
+        "model_input_contract": (
+            "concatenate(user_profile, candidate_product_features)"
+        ),
+        "model_output": "sigmoid candidate relevance score; not a purchase probability",
+        "numeric_preprocessing": numeric_preprocessing,
+    }
+    metadata_path = OUTPUT_DIR / "feature_metadata.json"
+    with metadata_path.open("w", encoding="utf-8") as file:
+        json.dump(feature_metadata, file, indent=2, ensure_ascii=False)
+
+    evaluation_path = OUTPUT_DIR / "recommendation_evaluation.json"
+    with evaluation_path.open("w", encoding="utf-8") as file:
+        json.dump(run_summary, file, indent=2, ensure_ascii=False)
+
+    print(f"Model saved to: {keras_path}")
+    print(f"Metadata saved to: {metadata_path}")
+    print(f"Evaluation saved to: {evaluation_path}")
 
 
 # ============================================================
@@ -979,7 +1110,8 @@ def main():
     (
         products,
         product_features,
-        feature_names
+        feature_names,
+        numeric_preprocessing,
     ) = build_product_features(
         products
     )
@@ -991,7 +1123,8 @@ def main():
     purchases = build_purchase_history(
         users,
         orders,
-        order_items
+        order_items,
+        products,
     )
 
     # --------------------------------------------------------
@@ -1018,41 +1151,105 @@ def main():
     )
 
     # --------------------------------------------------------
-    # ML dataset
+    # User-disjoint data split; remove each positive target from its profile.
     # --------------------------------------------------------
 
-    X, y = build_ml_dataset(
+    train_users, validation_users, test_users, eligible_user_count = (
+        split_eligible_users(products, purchases)
+    )
+    print_section("7. Creating user-disjoint training data")
+    print(
+        f"Eligible users: {eligible_user_count}; "
+        f"train={len(train_users)}, validation={len(validation_users)}, "
+        f"test={len(test_users)}"
+    )
+
+    X_train, y_train, train_counts = build_pair_dataset(
+        train_users,
         products,
         product_features,
         purchases,
-        user_profiles
+        seed=RANDOM_SEED,
     )
-
-    # --------------------------------------------------------
-    # Neural network
-    # --------------------------------------------------------
-
-    model = build_model(
-        input_dimension=X.shape[1]
+    X_validation, y_validation, validation_counts = build_pair_dataset(
+        validation_users,
+        products,
+        product_features,
+        purchases,
+        seed=RANDOM_SEED + 1,
     )
+    print(f"Training pairs: {train_counts}")
+    print(f"Validation pairs: {validation_counts}")
 
     # --------------------------------------------------------
-    # Train
+    # Train and evaluate on unseen users
     # --------------------------------------------------------
 
-    train_model(
+    model = build_model(input_dimension=X_train.shape[1])
+    training_summary = train_model(
         model,
-        X,
-        y
+        X_train,
+        y_train,
+        X_validation,
+        y_validation,
+    )
+    test_summary = evaluate_test_rankings(
+        test_users,
+        train_users,
+        products,
+        product_features,
+        purchases,
+        model,
+    )
+
+    run_summary = {
+        "dataset_dir": str(DATA_DIR),
+        "seed": RANDOM_SEED,
+        "products": int(len(products)),
+        "users": int(len(users)),
+        "completed_orders": int(len(orders)),
+        "valid_completed_interactions": int(len(purchases)),
+        "eligible_users": int(eligible_user_count),
+        "user_split": {
+            "train": sorted(train_users),
+            "validation": sorted(validation_users),
+            "test": sorted(test_users),
+        },
+        "training_pairs": train_counts,
+        "validation_pairs": validation_counts,
+        "training": training_summary,
+        "test_ranking": test_summary,
+        "model_parameters": int(model.count_params()),
+        "note": (
+            "Synthetic-data evaluation only. Model and content metrics use "
+            "held-out users; each target product is excluded from its profile."
+        ),
+    }
+
+    print_section("10. Held-out-user ranking comparison")
+    for method, metrics in test_summary["metrics"].items():
+        print(
+            f"{method}: HitRate@5={metrics['hit_rate_at_5']:.3f}, "
+            f"HitRate@10={metrics['hit_rate_at_10']:.3f}, "
+            f"NDCG@10={metrics['ndcg_at_10']:.3f}, "
+            f"MRR={metrics['mrr']:.3f}, folds={metrics['folds']}"
+        )
+    print(
+        f"Test users with evaluable profiles: "
+        f"{test_summary['test_users_with_evaluable_profiles']}; "
+        f"out-of-stock holdout targets excluded: "
+        f"{test_summary['out_of_stock_holdout_targets']}"
     )
 
     # --------------------------------------------------------
-    # Save
+    # Save candidate model and reproducibility metadata
     # --------------------------------------------------------
 
     save_model(
         model,
-        feature_names
+        feature_names,
+        numeric_preprocessing,
+        run_summary,
     )
 
     print_section("DONE")
