@@ -230,5 +230,34 @@
     "price",
     "rating",
     "discount"
-  ]
+  ],
+  "model_input_dimension": 458,
+  "model_input_contract": "concatenate(user_profile, candidate_product_features)",
+  "model_output": "sigmoid candidate relevance score; not a purchase probability",
+  "numeric_preprocessing": {
+    "price": {
+      "transform": "log1p(max(price, 0))",
+      "min_max": {
+        "min": 0.5822156071662903,
+        "max": 10.518699645996094,
+        "constant_feature_uses_zero": false
+      }
+    },
+    "rating": {
+      "transform": "identity",
+      "min_max": {
+        "min": 2.509999990463257,
+        "max": 4.989999771118164,
+        "constant_feature_uses_zero": false
+      }
+    },
+    "discount": {
+      "transform": "identity",
+      "min_max": {
+        "min": 0.03999999910593033,
+        "max": 19.610000610351562,
+        "constant_feature_uses_zero": false
+      }
+    }
+  }
 }
