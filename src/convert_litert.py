@@ -1,199 +1,149 @@
-"""Convert the current experimental Keras recommender to LiteRT and check parity.
-
-Set SHOPMIND_DATA_DIR and SHOPMIND_OUTPUT_DIR to the dataset/artifact folders
-before running. The script compares Keras and LiteRT scores over every available
-candidate in the saved user-disjoint test split.
-"""
-
-from __future__ import annotations
+"""Convert the trained Keras model to LiteRT and check ranking parity."""
 
 import json
-from pathlib import Path
 
 import numpy as np
 import tensorflow as tf
 from ai_edge_litert.interpreter import Interpreter
 
-import recommendation_pipeline as pipeline
+from shopmind_recommender.config import OUTPUT_DIR, SPLIT_SEED, project_path
+from shopmind_recommender.data import build_purchase_history, clean_tables, load_tables
+from shopmind_recommender.features import encode_products
+from shopmind_recommender.ranking import candidate_cases, split_users
 
 
-BATCH_SIZE = 1024
+BATCH_SIZE = 512
 PARITY_TOLERANCE = 1e-5
 
 
-def build_test_candidate_inputs():
-    products, users, orders, order_items = pipeline.load_data()
-    products, users, orders, order_items = pipeline.clean_data(
-        products, users, orders, order_items
-    )
-    products, product_features, _, _ = pipeline.build_product_features(products)
-    purchases = pipeline.build_purchase_history(
-        users, orders, order_items, products
-    )
-    train_users, _, test_users, _ = pipeline.split_eligible_users(
-        products, purchases
-    )
-
-    product_id_to_index = {
-        int(product_id): index
-        for index, product_id in enumerate(products["id"])
-    }
-    available_ids = set(
-        products.loc[products["stock"] > 0, "id"].astype(int)
-    )
-    all_blocks = []
+def make_test_inputs(products, vectors, purchases, test_users):
+    """Create the exact user-profile/product pairs used for the held-out test."""
+    blocks = []
     folds = []
     cursor = 0
 
-    for user_id in sorted(test_users):
-        user_rows = purchases[purchases["userId"].astype(int) == int(user_id)]
-        purchased_ids = set(user_rows["productId"].astype(int)) & set(
-            product_id_to_index
-        )
-        for target_id in sorted(purchased_ids):
-            if target_id not in available_ids:
-                continue
-            profile_rows = user_rows[
-                user_rows["productId"].astype(int) != target_id
-            ]
-            profile = pipeline.build_profile_from_purchase_rows(
-                profile_rows,
-                product_id_to_index,
-                product_features,
-            )
-            if profile is None:
-                continue
+    for user_id, target_id, candidate_ids, profile, candidate_vectors in candidate_cases(
+        test_users, products, vectors, purchases
+    ):
+        inputs = np.concatenate(
+            [np.repeat(profile[None, :], len(candidate_ids), axis=0), candidate_vectors],
+            axis=1,
+        ).astype(np.float32)
+        blocks.append(inputs)
+        folds.append({
+            "target_id": target_id,
+            "candidate_ids": candidate_ids,
+            "start": cursor,
+            "stop": cursor + len(candidate_ids),
+        })
+        cursor += len(candidate_ids)
 
-            candidates = sorted(available_ids - (purchased_ids - {target_id}))
-            candidate_vectors = product_features[
-                [product_id_to_index[pid] for pid in candidates]
-            ]
-            inputs = np.concatenate(
-                [
-                    np.repeat(profile.reshape(1, -1), len(candidates), axis=0),
-                    candidate_vectors,
-                ],
-                axis=1,
-            ).astype(np.float32)
-            all_blocks.append(inputs)
-            folds.append(
-                {
-                    "user_id": int(user_id),
-                    "target_id": int(target_id),
-                    "candidate_ids": candidates,
-                    "start": cursor,
-                    "stop": cursor + len(candidates),
-                }
-            )
-            cursor += len(candidates)
-
-    if not all_blocks:
-        raise RuntimeError("No user-disjoint test candidates were constructed.")
-    return np.vstack(all_blocks), folds, len(train_users), len(test_users)
+    if not blocks:
+        raise ValueError("No held-out test examples could be created.")
+    return np.vstack(blocks), folds
 
 
-def run_litert(interpreter, inputs):
-    input_detail = interpreter.get_input_details()[0]
-    output_detail = interpreter.get_output_details()[0]
-    if input_detail["dtype"] != np.float32:
-        raise TypeError(f"Expected float32 LiteRT input, got {input_detail['dtype']}")
-    if output_detail["dtype"] != np.float32:
-        raise TypeError(f"Expected float32 LiteRT output, got {output_detail['dtype']}")
+def predict_litert(interpreter, inputs):
+    """Score all rows in small batches, padding only the final short batch."""
+    input_info = interpreter.get_input_details()[0]
+    output_info = interpreter.get_output_details()[0]
+    if input_info["dtype"] != np.float32 or output_info["dtype"] != np.float32:
+        raise TypeError("The model must use float32 inputs and outputs.")
 
     batch_size = min(BATCH_SIZE, len(inputs))
-    interpreter.resize_tensor_input(
-        input_detail["index"], [batch_size, inputs.shape[1]], strict=False
-    )
+    interpreter.resize_tensor_input(input_info["index"], [batch_size, inputs.shape[1]])
     interpreter.allocate_tensors()
     input_index = interpreter.get_input_details()[0]["index"]
     output_index = interpreter.get_output_details()[0]["index"]
 
-    outputs = []
+    scores = []
     for start in range(0, len(inputs), batch_size):
         batch = inputs[start:start + batch_size]
-        actual_count = len(batch)
-        if actual_count < batch_size:
+        count = len(batch)
+        if count < batch_size:
             padded = np.zeros((batch_size, inputs.shape[1]), dtype=np.float32)
-            padded[:actual_count] = batch
+            padded[:count] = batch
             batch = padded
         interpreter.set_tensor(input_index, batch)
         interpreter.invoke()
-        outputs.append(
-            interpreter.get_tensor(output_index)[:actual_count].reshape(-1)
-        )
-    return np.concatenate(outputs)
+        scores.append(interpreter.get_tensor(output_index)[:count].reshape(-1))
+    return np.concatenate(scores)
+
+
+def compare_top_five(keras_scores, lite_scores, folds):
+    same_top_one = 0
+    same_top_five = 0
+    for fold in folds:
+        start, stop = fold["start"], fold["stop"]
+        ids = np.asarray(fold["candidate_ids"], dtype=np.int64)
+        keras_order = np.lexsort((ids, -keras_scores[start:stop]))
+        lite_order = np.lexsort((ids, -lite_scores[start:stop]))
+        same_top_one += int(keras_order[0] == lite_order[0])
+        same_top_five += int(np.array_equal(keras_order[:5], lite_order[:5]))
+    return same_top_one, same_top_five
 
 
 def main():
-    output_dir = pipeline.OUTPUT_DIR
-    keras_path = output_dir / "recommendation_model.keras"
-    litert_path = output_dir / "recommendation_model.tflite"
-    report_path = output_dir / "litert_parity.json"
-    if not keras_path.is_file():
-        raise FileNotFoundError(f"Keras model not found: {keras_path}")
+    model_path = OUTPUT_DIR / "recommendation_model.keras"
+    tflite_path = OUTPUT_DIR / "recommendation_model.tflite"
+    report_path = OUTPUT_DIR / "litert_parity.json"
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Keras model not found: {model_path}")
 
-    model = tf.keras.models.load_model(keras_path)
-    keras_input_dimension = int(model.input_shape[-1])
-    converter = tf.lite.TFLiteConverter.from_keras_model(model)
-    converted_model = converter.convert()
-    litert_path.write_bytes(converted_model)
+    tables = clean_tables(load_tables())
+    feature_data = encode_products(tables)
+    purchases = build_purchase_history(tables)
+    train_users, _, test_users = split_users(feature_data.products, purchases)
 
-    inputs, folds, train_user_count, test_user_count = build_test_candidate_inputs()
-    if inputs.shape[1] != keras_input_dimension:
-        raise ValueError(
-            f"Test input width {inputs.shape[1]} does not match Keras width "
-            f"{keras_input_dimension}"
-        )
+    model = tf.keras.models.load_model(model_path)
+    inputs, folds = make_test_inputs(
+        feature_data.products, feature_data.vectors, purchases, test_users
+    )
+    if inputs.shape[1] != int(model.input_shape[-1]):
+        raise ValueError("Test input width does not match the Keras model.")
 
     keras_scores = model.predict(inputs, batch_size=BATCH_SIZE, verbose=0).reshape(-1)
-    interpreter = Interpreter(model_content=converted_model, num_threads=1)
+    converted = tf.lite.TFLiteConverter.from_keras_model(model).convert()
+    interpreter = Interpreter(model_content=converted, num_threads=1)
     interpreter.allocate_tensors()
-    litert_scores = run_litert(interpreter, inputs)
+    lite_scores = predict_litert(interpreter, inputs)
 
-    absolute_error = np.abs(keras_scores - litert_scores)
-    top5_matches = 0
-    top1_matches = 0
-    for fold in folds:
-        start, stop = fold["start"], fold["stop"]
-        candidate_ids = np.asarray(fold["candidate_ids"], dtype=np.int64)
-        keras_order = np.lexsort((candidate_ids, -keras_scores[start:stop]))
-        litert_order = np.lexsort((candidate_ids, -litert_scores[start:stop]))
-        top1_matches += int(keras_order[0] == litert_order[0])
-        keras_top5 = candidate_ids[keras_order[:5]].tolist()
-        litert_top5 = candidate_ids[litert_order[:5]].tolist()
-        top5_matches += int(keras_top5 == litert_top5)
-
+    errors = np.abs(keras_scores - lite_scores)
+    same_top_one, same_top_five = compare_top_five(keras_scores, lite_scores, folds)
     report = {
-        "keras_model": pipeline.portable_path(keras_path),
-        "litert_model": pipeline.portable_path(litert_path),
-        "input_shape": [None, keras_input_dimension],
+        "keras_model": project_path(model_path),
+        "litert_model": project_path(tflite_path),
+        "input_shape": [None, int(model.input_shape[-1])],
         "output_shape": [None, 1],
         "input_dtype": "float32",
         "output_dtype": "float32",
-        "test_train_users": int(train_user_count),
-        "test_users": int(test_user_count),
-        "test_candidate_scores_compared": int(len(inputs)),
-        "holdout_folds_compared": int(len(folds)),
-        "max_absolute_error": float(np.max(absolute_error)),
-        "mean_absolute_error": float(np.mean(absolute_error)),
+        "train_users": len(train_users),
+        "test_users": len(test_users),
+        "candidate_scores_compared": int(len(inputs)),
+        "holdout_folds_compared": len(folds),
+        "max_absolute_error": float(errors.max()),
+        "mean_absolute_error": float(errors.mean()),
         "parity_tolerance": PARITY_TOLERANCE,
-        "within_tolerance": bool(np.max(absolute_error) <= PARITY_TOLERANCE),
-        "top1_rankings_identical": int(top1_matches),
-        "top5_rankings_identical": int(top5_matches),
-        "ranking_folds": int(len(folds)),
-        "model_size_bytes": int(litert_path.stat().st_size),
+        "within_tolerance": bool(errors.max() <= PARITY_TOLERANCE),
+        "top_one_rankings_identical": same_top_one,
+        "top_five_rankings_identical": same_top_five,
+        "ranking_folds": len(folds),
+        "model_size_bytes": len(converted),
     }
-    report_path.write_text(
-        json.dumps(report, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    print(json.dumps(report, indent=2, ensure_ascii=False))
     if not report["within_tolerance"]:
-        raise RuntimeError(
-            f"Keras/LiteRT parity failed: max error "
-            f"{report['max_absolute_error']:.8g} exceeds "
-            f"{PARITY_TOLERANCE:.8g}"
+        raise RuntimeError("Keras and LiteRT scores differ beyond the allowed tolerance.")
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    tflite_path.write_bytes(converted)
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    evaluation_path = OUTPUT_DIR / "recommendation_evaluation.json"
+    if evaluation_path.is_file():
+        evaluation = json.loads(evaluation_path.read_text(encoding="utf-8"))
+        evaluation["litert_export_status"] = "Converted and parity-checked."
+        evaluation_path.write_text(
+            json.dumps(evaluation, indent=2, ensure_ascii=False), encoding="utf-8"
         )
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

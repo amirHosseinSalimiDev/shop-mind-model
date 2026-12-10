@@ -1,19 +1,25 @@
-# ShopMind Recommendation Model
+# ShopMind recommendation model
 
-This repository contains the recommendation model code, its data, generated model artifacts, and implementation documents in one place.
+A small, learnable Python project for training and exporting an on-device product ranker. The current data is synthetic, so its scores demonstrate the pipeline and do not predict real customer behavior.
 
-## Project layout
+## Project map
 
-- `src/` contains the data generator, training/evaluation pipeline, LiteRT converter, and inference demo.
-- `tools/` contains small manual inspection utilities.
-- `data/source/` contains the original CSV exports. The product catalog is used to generate the synthetic dataset; the other source exports are retained for reference.
-- `data/synthetic/` contains the fabricated users and transactions used by the current pipeline. These are presentation/demo data, not observed customer behavior.
-- `artifacts/` contains the model and reports used by the project. `artifacts/runs/synthetic-shopmind/` preserves the separate output set that came with the former `model-test-data` folder; files there differ from the current artifacts in some cases.
-- `docs/` contains the model specification, Android handoff, Persian implementation explanation, and synthetic demo notes.
+- `src/shopmind_recommender/config.py`: shared paths and fixed feature/model sizes.
+- `data.py`: reads CSV tables, removes invalid rows, and keeps completed purchases.
+- `features.py`: encodes products as 229 values and builds purchase profiles.
+- `ranking.py`: makes train examples and compares ranking methods.
+- `training.py`: builds, trains, evaluates, and saves the model.
+- `src/recommendation_pipeline.py`: small command-line entry point for training.
+- `src/convert_litert.py`: converts Keras to LiteRT and checks score/ranking parity.
+- `src/demo_litert_inference.py`: prints model and content-baseline recommendations.
+- `src/generate_synthetic_data.py`: regenerates fabricated users and transactions.
+- `artifacts/`: current model, feature contract, and evaluation reports.
+- `artifacts/runs/synthetic-shopmind/`: preserved artifacts from the earlier project version.
+- `docs/`: data, model, and Android integration guides.
 
-## Run from the project root
+## Run
 
-Use the existing virtual environment:
+From the project root in PowerShell:
 
 ```powershell
 .\.venv\Scripts\python.exe .\src\recommendation_pipeline.py
@@ -21,10 +27,12 @@ Use the existing virtual environment:
 .\.venv\Scripts\python.exe .\src\demo_litert_inference.py --user-id 10026 --top-k 5
 ```
 
-The pipeline reads `data/synthetic/` and writes to `artifacts/` by default. Set `SHOPMIND_DATA_DIR` or `SHOPMIND_OUTPUT_DIR` to override either path. To regenerate the synthetic CSVs from the source product catalog, run:
+Training reads `data/synthetic` and writes to `artifacts`. `SHOPMIND_DATA_DIR` and `SHOPMIND_OUTPUT_DIR` can point to other folders. To recreate the fabricated CSVs, run `.\.venv\Scripts\python.exe .\src\generate_synthetic_data.py`.
 
-```powershell
-.\.venv\Scripts\python.exe .\src\generate_synthetic_data.py
-```
+## Model contract and latest result
 
-See [the synthetic dataset guide](docs/synthetic_dataset.md) for dataset details and [the Android handoff](docs/Android_Recommendation_Implementation_Handoff.md) for the integration contract.
+Each product and user profile has 229 float values. LiteRT input is `[user profile (229), candidate product (229)]`, for 458 float32 values; output is a relevance score, not a purchase probability. Metadata defines feature order and numeric scaling.
+
+On the fixed held-out synthetic split (34 unseen users, 305 ranking folds), the retrained interaction model reached NDCG@10 0.389 and HitRate@5 0.443. The previous model reached 0.277 and 0.354 on the same split; the content baseline reached 0.378 and 0.423. LiteRT conversion matched Keras within `1.79e-7`, with identical top-1 and top-5 rankings across all 305 folds. See `artifacts/recommendation_evaluation.json` and `artifacts/litert_parity.json` for full results.
+
+The Android app still has the previous `.tflite` asset. Copy the newly exported `artifacts/recommendation_model.tflite` to `ShopMind/app/src/main/assets/recommendation_model.tflite` when updating the app. The feature metadata contract has not changed.

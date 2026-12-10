@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import csv
 import random
-import shutil
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -160,56 +159,11 @@ def main() -> None:
     })
 
     out.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(products_path, out / PRODUCTS_FILE)
+    (out / PRODUCTS_FILE).write_bytes(products_path.read_bytes())
     write_csv(out / USERS_FILE, ["id", "username", "createdAt"], users)
     write_csv(out / ORDERS_FILE, ["id", "userId", "totalAmount", "createdAt", "status"], orders)
     write_csv(out / ITEMS_FILE, ["id", "orderId", "productId", "quantity", "unitPrice"], items)
 
-    readme = f"""# ShopMind synthetic presentation dataset
-
-All users and transactions in this folder are **fabricated** with seed {SEED}.
-They are for a university presentation and pipeline demonstrations only. They
-are not customer records and must not be presented as measured customer behavior.
-
-`{PRODUCTS_FILE}` is an unchanged copy of the provided 194-product catalog.
-The other CSVs retain the pipeline's semicolon-separated schema.
-
-## Included scenarios
-
-- 250 synthetic user IDs; no names, phone numbers, or passwords.
-- Users 10001-10010 have no orders (cold start).
-- Users 10011-10020 have only pending/cancelled orders (no valid purchases).
-- Users 10021-10025 have one completed product purchase (too little history for holdout evaluation).
-- Remaining users have 4-8 orders, with completed, cancelled, and pending statuses.
-- Purchase quantities vary; some orders contain duplicate product lines and repeated purchases.
-- Preference patterns include single-category, two-category, and broad shoppers.
-- Product IDs use the real catalog; no fabricated product metadata is mixed in.
-- Two documented integrity fixtures test joins: one line has an unknown product ID,
-  and one line references a missing order ID.
-
-The pipeline should count only `COMPLETED` orders when building purchase
-history. Most order-item rows link to valid orders and products; two deliberate
-exceptions are documented below to exercise defensive joins.
-
-Regenerate reproducibly from the project with:
-
-```powershell
-.\\.venv\\Scripts\\python.exe .\\src\\generate_synthetic_data.py
-```
-
-Generation summary: {len(users)} users, {len(orders)} orders, {len(items)} order-item rows;
-statuses: {dict(status_counts)}.
-
-## Run the existing pipeline on this dataset (PowerShell)
-
-The pipeline reads this folder and writes model files to the project's
-artifacts directory by default:
-
-```powershell
-.\\.venv\\Scripts\\python.exe .\\src\\recommendation_pipeline.py
-```
-"""
-    (out / "README.md").write_text(readme, encoding="utf-8")
     print(f"Created synthetic dataset: {out}")
     print(f"Products: {len(products)}; users: {len(users)}; orders: {len(orders)}; order items: {len(items)}")
     print(f"Order statuses: {dict(status_counts)}")

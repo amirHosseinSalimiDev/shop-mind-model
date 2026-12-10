@@ -1,91 +1,31 @@
-# ShopMind synthetic presentation dataset
+# Synthetic dataset and running the pipeline
 
-All users and transactions in this folder are **fabricated** with seed 20260930.
-They are for a university presentation and pipeline demonstrations only. They
-are not customer records and must not be presented as measured customer behavior.
+All users and transactions in `data/synthetic` are fabricated from the 194-product catalog. They are presentation data, not observed customer behavior. The generator uses seed `20260930` and creates 250 users, including cold-start users, users with only pending/cancelled orders, and users with completed purchases.
 
-`shopmind_db-query-products.csv` is an unchanged copy of the provided 194-product catalog.
-The other CSVs retain the pipeline's semicolon-separated schema.
+The pipeline joins order items to valid users, completed orders, and known products. Only completed orders with positive quantities contribute to purchase history. Each product is represented by category, brand, tags, price, rating, and discount features. The resulting 229-value product vectors and user profiles form a 458-value model input.
 
-## Included scenarios
-
-- 250 synthetic user IDs; no names, phone numbers, or passwords.
-- Users 10001-10010 have no orders (cold start).
-- Users 10011-10020 have only pending/cancelled orders (no valid purchases).
-- Users 10021-10025 have one completed product purchase (too little history for holdout evaluation).
-- Remaining users have 4-8 orders, with completed, cancelled, and pending statuses.
-- Purchase quantities vary; some orders contain duplicate product lines and repeated purchases.
-- Preference patterns include single-category, two-category, and broad shoppers.
-- Product IDs use the real catalog; no fabricated product metadata is mixed in.
-- Two documented integrity fixtures test joins: one line has an unknown product ID,
-  and one line references a missing order ID.
-
-The pipeline should count only `COMPLETED` orders when building purchase
-history. Most order-item rows link to valid orders and products; two deliberate
-exceptions are documented below to exercise defensive joins.
-
-Regenerate reproducibly from the project with:
+## Run
 
 ```powershell
 .\.venv\Scripts\python.exe .\src\generate_synthetic_data.py
-```
-
-Generation summary: 250 users, 1371 orders, 3579 order-item rows;
-statuses: {'PENDING': 100, 'CANCELLED': 113, 'COMPLETED': 1158}.
-
-## Run the existing pipeline on this dataset (PowerShell)
-
-The pipeline uses `data/synthetic` as its default input and writes model files to `artifacts`. Both paths can be overridden with environment variables:
-
-```powershell
 .\.venv\Scripts\python.exe .\src\recommendation_pipeline.py
-```
-
-The corrected pipeline uses user-disjoint train/validation/test splits, excludes each
-positive target from its profile, uses early stopping, and compares neural, content,
-and popularity ranking on held-out users. It writes:
-
-- `artifacts/recommendation_model.keras`
-- `artifacts/feature_metadata.json` (including feature order and exact numeric scaling bounds)
-- `artifacts/recommendation_evaluation.json` (splits, training summary, ranking metrics)
-- `artifacts/pipeline_run.log`
-
-On the current synthetic dataset, the content baseline ranked above the neural
-classifier. Keep the content baseline as the preferred demo ranker; the metrics
-are synthetic-data results only.
-
-For users without a valid completed-purchase profile, the demo returns the top
-in-stock items by completed-purchase quantity as a cold-start fallback. Printed
-scores are labeled by type (`cosine_similarity` or
-`normalized_purchase_popularity`). The training pipeline filters completed-order
-items that reference products absent from the catalog.
-
-## Convert and verify the experimental model (PowerShell)
-
-Install the LiteRT Python runtime into the project virtual environment, then run
-the reproducible converter/parity check from the project directory:
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install ai-edge-litert==2.2.0
 .\.venv\Scripts\python.exe .\src\convert_litert.py
-```
-
-Conversion outputs `recommendation_model.tflite` and `litert_parity.json` in
-`artifacts`. The check compares Keras and LiteRT scores and top-five rankings on
-all test candidates. This model remains experimental because the content-based
-baseline ranked better in the synthetic held-out test.
-
-## Run an example LiteRT inference
-
-From the project directory, this uses synthetic user 10026 and prints the neural
-LiteRT model's top five plus the content-baseline top five for comparison:
-
-```powershell
 .\.venv\Scripts\python.exe .\src\demo_litert_inference.py --user-id 10026 --top-k 5
 ```
 
-The script builds the user profile from that user's completed purchases, forms
-one 458-value input per available unpurchased candidate, and sorts by LiteRT
-score. Use another synthetic ID with `--user-id`; users without a completed
-purchase profile receive a message explaining the fallback and are not scored
-by the personalized model.
+The training command writes the Keras model, metadata, and ranking report to `artifacts/`. The converter writes a LiteRT model only after its output passes score parity against Keras. Set `SHOPMIND_DATA_DIR` or `SHOPMIND_OUTPUT_DIR` to use different folders.
+
+## Current evaluation
+
+Users are split into separate training, validation, and test groups with seed 42. The final test covers 34 unseen users and 305 held-out purchase folds. The trained model is selected using validation data; test data is used for the final comparison.
+
+| Method | HitRate@5 | NDCG@10 | MRR | Median rank |
+|---|---:|---:|---:|---:|
+| Retrained interaction model | 0.443 | 0.389 | 0.363 | 12 |
+| Content baseline | 0.423 | 0.378 | 0.357 | 14 |
+| Previous neural model | 0.354 | 0.277 | 0.243 | 23 |
+| Purchase popularity | 0.033 | 0.027 | 0.033 | 80 |
+
+The retrained model has 22,561 parameters and uses two hidden layers (32 and 16 units). LiteRT uses float32 `[batch, 458]` input and `[batch, 1]` output. See `artifacts/recommendation_evaluation.json` and `artifacts/litert_parity.json` for detailed counts and scores.
+
+These results show improvement on this fixed synthetic test. They do not establish performance on real shoppers. A user with no completed-purchase profile should receive a separate non-personalized fallback; do not treat its scores as personalized model output.

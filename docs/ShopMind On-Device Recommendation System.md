@@ -5,7 +5,7 @@ You are working on the ShopMind Android application, an e-commerce university pr
 
 The recommendation system has already been trained and validated on the Python side. Your job from this point forward is to integrate the existing recommendation pipeline into the Android application without changing the model contract or preprocessing behavior.
 
-Do not retrain the model unless explicitly requested.
+The Python model has been retrained. Use the current artifacts and keep the 229/458 Android contract unchanged.
 
 
 # 1. Project Goal
@@ -34,38 +34,11 @@ There is no recommendation backend.
 
 # 2. Current Recommendation Architecture
 
-The current architecture is:
+The Android flow is:
 
-Room Purchase History
-        ↓
-Purchased Product IDs
-        ↓
-Product Entities
-        ↓
-Product Feature Encoder
-        ↓
-229-dimensional Product Vector
-        ↓
-Weighted User Profile Builder
-        ↓
-229-dimensional User Profile
-        ↓
-Candidate Product Filtering
-        ↓
-Candidate Product Feature Vector
-        ↓
-Concatenate User Profile + Candidate Product
-        ↓
-458-dimensional Float32 input
-        ↓
-LiteRT Model
-        ↓
-Relevance Score
-        ↓
-Sort Descending
-        ↓
-Top-K Recommendations
+`completed purchase history ↓ product vectors ↓ weighted user profile ↓ available, unpurchased products ↓ LiteRT scores ↓ top-K results`
 
+The model input is `[user profile (229), candidate product (229)]`, a 458-value float32 vector. Inside the model, it splits the two vectors, multiplies matching feature values to create interaction features, and combines the original vectors and interactions before two dense layers (32 and 16 units). The single output is a relevance score for sorting.
 
 # 3. Existing Model Artifacts
 
@@ -79,7 +52,7 @@ Metadata:
 
 feature_metadata.json
 
-Both files were generated from the same Python recommendation pipeline and must be treated as the source of truth for Android integration.
+The current model was retrained in the Python project. The model and metadata in its `artifacts/` folder are the source of truth for Android integration; feature order and preprocessing are unchanged.
 
 The Android implementation must reproduce the preprocessing contract defined by these files.
 
@@ -823,217 +796,47 @@ This proves that the current recommendation_model.tflite can successfully perfor
 
 # 28. Current Evaluation Results
 
-The current synthetic evaluation contains:
+The current fixed synthetic test contains 34 unseen users and 305 held-out ranking folds. The retrained interaction model was selected using validation data before this test comparison.
 
-Test users with evaluable profiles: 34
-Evaluation folds: 305
+| Method | Hit Rate @5 | NDCG @10 | MRR | Median Rank |
+|---|---:|---:|---:|---:|
+| Retrained interaction model | 0.44262 | 0.38863 | 0.36259 | 12 |
+| Content baseline | 0.42295 | 0.37763 | 0.35683 | 14 |
+| Previous neural model | 0.35410 | 0.27724 | 0.24290 | 23 |
+| Purchase popularity | 0.03279 | 0.02708 | 0.03265 | 80 |
 
-Content-Based:
+The new model has 22,561 parameters and uses hidden layers of 32 and 16 units. These are synthetic-data results, not estimates of real customer behavior. Full metrics and conversion checks are in `artifacts/recommendation_evaluation.json` and `artifacts/litert_parity.json` in the model project.
 
-Hit Rate @5:
-0.42295
-
-NDCG @5:
-0.35985
-
-Hit Rate @10:
-0.47869
-
-NDCG @10:
-0.37763
-
-MRR:
-0.35683
-
-Median Rank:
-14
+The architecture may change when explicitly requested, but Android must continue to follow the metadata and the 229-feature / 458-input contract.
 
 
-Neural:
+# 29. Update and Verify the Android Model
 
-Hit Rate @5:
-0.35410
+The Kotlin recommendation classes are present in the Android project. The Android model asset is older than the current Python export. To use the retrained model:
 
-NDCG @5:
-0.25490
-
-Hit Rate @10:
-0.42295
-
-NDCG @10:
-0.27724
-
-MRR:
-0.24290
-
-Median Rank:
-23
-
-
-Popularity:
-
-Hit Rate @5:
-0.03279
-
-NDCG @5:
-0.01775
-
-Hit Rate @10:
-0.06230
-
-NDCG @10:
-0.02708
-
-MRR:
-0.03265
-
-Median Rank:
-80
-
-
-These are synthetic-data evaluation results only.
-
-The current Content-Based baseline performs better than the Neural model on this evaluation.
-
-Do not assume that the Neural model is automatically better simply because it uses a neural network.
-
-Do not change the current model architecture unless explicitly requested.
-
-
-# 29. Implementation Order
-
-Implement the Android integration in the following order.
-
-Step 1:
-Copy:
-
-recommendation_model.tflite
-
-into Android assets.
-
-Step 2:
-Copy:
-
-feature_metadata.json
-
-into Android assets.
-
-Step 3:
-Implement FeatureMetadata parser.
-
-Step 4:
-Implement ProductFeatureEncoder.
-
-Step 5:
-Write ProductFeatureEncoder tests.
-
-Step 6:
-Implement UserProfileBuilder.
-
-Step 7:
-Write UserProfileBuilder tests.
-
-Step 8:
-Implement LiteRTRecommendationEngine.
-
-Step 9:
-Run the same User/Product inference in Python and Android.
-
-Step 10:
-Compare model scores.
-
-Step 11:
-Implement candidate filtering.
-
-Step 12:
-Connect the recommendation engine to Room.
-
-Step 13:
-Implement RecommendationRepository.
-
-Step 14:
-Connect RecommendationRepository to HomeViewModel.
-
-Step 15:
-Display Top-K recommendations in Compose.
-
-Step 16:
-Implement the new-user fallback.
-
-Step 17:
-Run the application on a physical Android device.
-
-Step 18:
-Measure inference latency and memory usage.
-
+1. Copy `artifacts/recommendation_model.tflite` from the model project to `app/src/main/assets/recommendation_model.tflite` in the Android project.
+2. Keep the existing `feature_metadata.json`; its feature order and preprocessing match the current model contract.
+3. Run the Android unit tests and verify tensor shape and type: float32 `[1, 458]` input and float32 `[1, 1]` output.
+4. Compare Android feature vectors and at least one user/product score with the Python reference.
+5. Run the app on a device and record latency and memory use.
 
 # 30. Current Project Status
 
-Completed:
+The Python side is complete: data preparation, 229-feature encoding, user profiles, user-disjoint training and evaluation, LiteRT export, and Keras/LiteRT parity are available in the `shop-mind-model` project. The current exported model has 458 float32 inputs and one float32 score output. The Android project contains Kotlin classes for metadata, feature encoding, profile building, LiteRT inference, and a recommendation repository, plus unit tests. The Android model asset still needs to be updated to the current exported model, then the Android tests and on-device checks need to be run.
 
-[x] Synthetic dataset
-[x] Product preprocessing
-[x] Purchase history generation
-[x] Completed-order filtering
-[x] Product feature engineering
-[x] 229-dimensional product vectors
-[x] User profile generation
-[x] Quantity-weighted profiles
-[x] User-level train/validation/test split
-[x] Training pair generation
-[x] Neural model training
-[x] Model evaluation
-[x] Content-Based baseline
-[x] Popularity baseline
-[x] Ranking metrics
-[x] Feature metadata generation
-[x] LiteRT/TFLite model export
-[x] LiteRT model inspection
-[x] LiteRT inference test
-[x] End-to-end Python recommendation test
-[x] User 10026 recommendation test
-
-
-Remaining:
-
-[ ] Android FeatureMetadata parser
-[ ] Android ProductFeatureEncoder
-[ ] Android UserProfileBuilder
-[ ] Android LiteRTRecommendationEngine
-[ ] Candidate filtering
-[ ] Room integration
-[ ] RecommendationRepository
-[ ] ViewModel integration
-[ ] Compose UI integration
-[ ] New-user fallback
-[ ] Python-vs-Android vector comparison
-[ ] Python-vs-Android inference comparison
-[ ] Physical device testing
-[ ] Performance measurement
-
+The current `feature_metadata.json` contract matches the Android asset semantically; the model architecture and trained weights changed, but feature order and numeric preprocessing did not.
 
 # 31. Critical Rules for the AI Agent
 
-When implementing the Android integration:
-
-1. Do not retrain the model.
-2. Do not change the 229-feature contract.
-3. Do not change the 458-input contract.
-4. Do not reorder feature_names.
-5. Do not manually invent normalization values.
-6. Use feature_metadata.json as the source of truth.
-7. Do not add views, clicks, favorites, searches, or UserBehavior as recommendation signals.
-8. Use only completed purchase history for personalization.
-9. Do not pass raw purchase data directly to LiteRT.
-10. Always construct the 229-dimensional User Profile first.
-11. Always concatenate User Profile first and Product Vector second.
-12. Do not interpret the model output as purchase probability.
-13. Exclude already purchased products from candidates.
-14. Exclude out-of-stock products.
-15. Do not put recommendation/ML logic inside Compose UI.
-16. Keep the Python implementation as the reference implementation.
-17. Validate Android output against the Python reference before considering the integration complete.
-
+1. Keep the 229-feature and 458-input contracts.
+2. Read feature order and numeric normalization from `feature_metadata.json`.
+3. Use only completed purchases for personalization.
+4. Build the 229-value user profile before inference.
+5. Concatenate user profile first and candidate product second.
+6. Treat model output as a ranking score, not a purchase probability.
+7. Exclude already purchased and out-of-stock products.
+8. Keep recommendation logic out of Compose UI.
+9. Compare Android vectors and scores with the Python reference before calling integration complete.
 
 # 32. Final Target Architecture
 
