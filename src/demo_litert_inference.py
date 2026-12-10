@@ -1,8 +1,8 @@
 """Run one synthetic user's candidate products through the LiteRT model.
 
-By default this uses synthetic user 10026 and the model under
-model-test-data/synthetic-shopmind/artifacts. Override SHOPMIND_DATA_DIR,
-SHOPMIND_OUTPUT_DIR or pass --model-path when needed.
+By default this uses synthetic user 10026 and the model under the project's
+artifacts directory. Override SHOPMIND_DATA_DIR, SHOPMIND_OUTPUT_DIR or pass
+--model-path when needed.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ def main():
     default_model_dir = Path(
         os.environ.get(
             "SHOPMIND_OUTPUT_DIR",
-            str(pipeline.DATA_DIR / "artifacts"),
+            str(pipeline.OUTPUT_DIR),
         )
     )
     parser = argparse.ArgumentParser(description=__doc__)

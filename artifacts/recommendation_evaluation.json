@@ -1,5 +1,5 @@
 {
-  "dataset_dir": "C:\\Users\\AmirHossein\\Desktop\\model-test-data\\synthetic-shopmind",
+  "dataset_dir": "data/synthetic",
   "seed": 42,
   "products": 194,
   "users": 250,

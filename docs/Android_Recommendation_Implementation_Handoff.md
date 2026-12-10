@@ -11,7 +11,7 @@ This guide is intended for the Android Studio agent working on the ShopMind proj
 - PurchaseHistoryItem is a simple projection, not a Room entity.
 - ProductDao.getPurchaseHistory() and getPurchasedProducts() currently include orders of every status. Update both so only completed orders are considered.
 - The actual keys in feature_metadata.json are feature_dimension, feature_names, model_input_dimension, model_input_contract, and numeric_preprocessing. Parse those keys as written.
-- No .tflite file was found in the listed files of shop-mind-model; a .keras file is present. Find or generate the TFLite export using the model project's export script. Do not retrain the model. The final file must be placed at app/src/main/assets/recommendation_model.tflite.
+- The current model project keeps its LiteRT model and metadata in `artifacts/`. The Android project already has `recommendation_model.tflite` and `feature_metadata.json` in `app/src/main/assets/`; compare them with the project artifacts before replacing either file. Do not retrain the model.
 - At the time of inspection, the Android repository had local changes in app/build.gradle.kts, ProductDao.kt, PurchaseHistoryEntity.kt, and gradle/libs.versions.toml. Preserve those changes.
 
 ## Contracts that must not change
@@ -29,8 +29,8 @@ This guide is intended for the Android Studio agent working on the ShopMind proj
 
 ### Step 1 — Prepare the assets
 
-1. Copy feature_metadata.json to app/src/main/assets/feature_metadata.json.
-2. Find or generate the correct TFLite export and copy it to app/src/main/assets/recommendation_model.tflite. Verify that both files exist and have nonzero sizes.
+1. Confirm `artifacts/feature_metadata.json` matches `app/src/main/assets/feature_metadata.json`.
+2. Confirm `artifacts/recommendation_model.tflite` matches `app/src/main/assets/recommendation_model.tflite`. Copy only if the Android assets need updating, then verify both files exist and have nonzero sizes.
 3. Keep the existing LiteRT dependency. Only update the version catalog if the actual API requires another artifact, and make the smallest necessary change.
 
 ### Step 2 — Implement FeatureMetadata

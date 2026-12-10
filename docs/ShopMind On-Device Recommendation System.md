@@ -100,7 +100,7 @@ Eligible Users: 225
 
 The dataset directory is:
 
-C:\Users\AmirHossein\Desktop\model-test-data\synthetic-shopmind
+data/synthetic
 
 
 # 5. Product Feature Contract

@@ -1,6 +1,6 @@
 {
-  "keras_model": "C:\\Users\\AmirHossein\\Desktop\\shop-mind-model\\recommendation_model.keras",
-  "litert_model": "C:\\Users\\AmirHossein\\Desktop\\shop-mind-model\\recommendation_model.tflite",
+  "keras_model": "artifacts/runs/synthetic-shopmind/recommendation_model.keras",
+  "litert_model": "artifacts/runs/synthetic-shopmind/recommendation_model.tflite",
   "input_shape": [
     null,
     458

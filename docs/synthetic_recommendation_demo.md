@@ -1,7 +1,7 @@
 # ShopMind recommendation demo — synthetic data
 
 **Prepared:** 2026-09-30  
-**Dataset:** `model-test-data/synthetic-shopmind`  
+**Dataset:** `data/synthetic`
 **Recommendation method shown:** content-based cosine similarity over product metadata and a purchase-derived user profile.
 
 > All accounts and purchases below are fabricated for a university presentation. These examples demonstrate how the pipeline behaves on the synthetic data; they are not evidence of real customer preference or production performance.

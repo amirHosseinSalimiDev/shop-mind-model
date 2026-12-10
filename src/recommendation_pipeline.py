@@ -16,13 +16,12 @@ import tensorflow as tf
 # Configuration
 # ============================================================
 
+PROJECT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get(
-    "SHOPMIND_DATA_DIR",
-    r"C:\Users\AmirHossein\Desktop\model-test-data\synthetic-shopmind",
+    "SHOPMIND_DATA_DIR", str(PROJECT_DIR / "data" / "synthetic")
 ))
 OUTPUT_DIR = Path(os.environ.get(
-    "SHOPMIND_OUTPUT_DIR",
-    r"C:\Users\AmirHossein\Desktop\shop-mind-model",
+    "SHOPMIND_OUTPUT_DIR", str(PROJECT_DIR / "artifacts")
 ))
 
 PRODUCTS_FILE = DATA_DIR / "shopmind_db-query-products.csv"
@@ -45,6 +44,14 @@ tf.config.experimental.enable_op_determinism()
 
 def ensure_output_dir():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def portable_path(path):
+    path = Path(path).resolve()
+    try:
+        return path.relative_to(PROJECT_DIR).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def print_section(title):
@@ -1203,7 +1210,7 @@ def main():
     )
 
     run_summary = {
-        "dataset_dir": str(DATA_DIR),
+        "dataset_dir": portable_path(DATA_DIR),
         "seed": RANDOM_SEED,
         "products": int(len(products)),
         "users": int(len(users)),

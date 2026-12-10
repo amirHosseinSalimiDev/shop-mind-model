@@ -1,0 +1,26 @@
+{
+  "keras_model": "artifacts/recommendation_model.keras",
+  "litert_model": "artifacts/recommendation_model.tflite",
+  "input_shape": [
+    null,
+    458
+  ],
+  "output_shape": [
+    null,
+    1
+  ],
+  "input_dtype": "float32",
+  "output_dtype": "float32",
+  "test_train_users": 157,
+  "test_users": 34,
+  "test_candidate_scores_compared": 55164,
+  "holdout_folds_compared": 305,
+  "max_absolute_error": 1.7881393432617188e-07,
+  "mean_absolute_error": 1.5438793354860536e-08,
+  "parity_tolerance": 1e-05,
+  "within_tolerance": true,
+  "top1_rankings_identical": 305,
+  "top5_rankings_identical": 305,
+  "ranking_folds": 305,
+  "model_size_bytes": 63024
+}

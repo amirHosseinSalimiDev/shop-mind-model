@@ -1,8 +1,4 @@
-"""Generate a reproducible, clearly synthetic ShopMind CSV dataset.
-
-The product catalog is copied from model-test-data. The remaining CSVs contain
-fabricated users and transactions; they must not be interpreted as real behavior.
-"""
+"""Generate a reproducible, clearly synthetic ShopMind CSV dataset."""
 
 from __future__ import annotations
 
@@ -15,9 +11,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parent
-SOURCE_DIR = ROOT.parent / "model-test-data"
-OUTPUT_DIR = SOURCE_DIR / "synthetic-shopmind"
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+SOURCE_DIR = PROJECT_DIR / "data" / "source"
+OUTPUT_DIR = PROJECT_DIR / "data" / "synthetic"
 PRODUCTS_FILE = "shopmind_db-query-products.csv"
 USERS_FILE = "shopmind_db-query-results-users.csv"
 ORDERS_FILE = "shopmind_db-query-results_orders.csv"
@@ -45,9 +41,6 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     args = parser.parse_args()
     out = args.output_dir.resolve()
-    if out.exists() and any(out.iterdir()):
-        raise SystemExit(f"Refusing to overwrite non-empty output directory: {out}")
-
     products_path = SOURCE_DIR / PRODUCTS_FILE
     if not products_path.is_file():
         raise SystemExit(f"Product catalog not found: {products_path}")
@@ -201,7 +194,7 @@ exceptions are documented below to exercise defensive joins.
 Regenerate reproducibly from the project with:
 
 ```powershell
-.\\.venv\\Scripts\\python.exe .\\generate_synthetic_data.py
+.\\.venv\\Scripts\\python.exe .\\src\\generate_synthetic_data.py
 ```
 
 Generation summary: {len(users)} users, {len(orders)} orders, {len(items)} order-item rows;
@@ -209,13 +202,11 @@ statuses: {dict(status_counts)}.
 
 ## Run the existing pipeline on this dataset (PowerShell)
 
-The pipeline supports optional data and output paths. These commands point it
-to this synthetic folder and keep generated model files in a separate folder:
+The pipeline reads this folder and writes model files to the project's
+artifacts directory by default:
 
 ```powershell
-$env:SHOPMIND_DATA_DIR = "C:\\Users\\AmirHossein\\Desktop\\model-test-data\\synthetic-shopmind"
-$env:SHOPMIND_OUTPUT_DIR = "C:\\Users\\AmirHossein\\Desktop\\model-test-data\\synthetic-shopmind\\artifacts"
-..\\shop-mind-model\\.venv\\Scripts\\python.exe ..\\shop-mind-model\\recommendation_pipeline.py
+.\\.venv\\Scripts\\python.exe .\\src\\recommendation_pipeline.py
 ```
 """
     (out / "README.md").write_text(readme, encoding="utf-8")

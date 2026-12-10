@@ -1,8 +1,10 @@
+from pathlib import Path
+
 import tensorflow as tf
 
 
 interpreter = tf.lite.Interpreter(
-    model_path=r"C:\Users\AmirHossein\Desktop\model-test-data\synthetic-shopmind\artifacts\recommendation_model.tflite"
+    model_path=str(Path(__file__).resolve().parent.parent / "artifacts" / "recommendation_model.tflite")
 )
 
 interpreter.allocate_tensors()

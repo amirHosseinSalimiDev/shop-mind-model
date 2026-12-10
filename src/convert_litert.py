@@ -164,8 +164,8 @@ def main():
         top5_matches += int(keras_top5 == litert_top5)
 
     report = {
-        "keras_model": str(keras_path),
-        "litert_model": str(litert_path),
+        "keras_model": pipeline.portable_path(keras_path),
+        "litert_model": pipeline.portable_path(litert_path),
         "input_shape": [None, keras_input_dimension],
         "output_shape": [None, 1],
         "input_dtype": "float32",
