@@ -135,6 +135,5 @@ logs/
 # Generated recommendation data
 # data/generated/
 
-# Keep source CSV exports local; the synthetic demo dataset is safe to track.
+# Keep local source exports out of Git. The synthetic dataset is tracked.
 data/source/*.csv
-!data/source/shopmind_db-query-products.csv

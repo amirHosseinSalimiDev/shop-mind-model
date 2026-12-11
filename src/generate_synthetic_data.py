@@ -11,7 +11,6 @@ from pathlib import Path
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-SOURCE_DIR = PROJECT_DIR / "data" / "source"
 OUTPUT_DIR = PROJECT_DIR / "data" / "synthetic"
 PRODUCTS_FILE = "shopmind_db-query-products.csv"
 USERS_FILE = "shopmind_db-query-results-users.csv"
@@ -40,7 +39,8 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     args = parser.parse_args()
     out = args.output_dir.resolve()
-    products_path = SOURCE_DIR / PRODUCTS_FILE
+    # Keep one catalog copy: it lives beside the generated synthetic tables.
+    products_path = OUTPUT_DIR / PRODUCTS_FILE
     if not products_path.is_file():
         raise SystemExit(f"Product catalog not found: {products_path}")
     products = read_products(products_path)
