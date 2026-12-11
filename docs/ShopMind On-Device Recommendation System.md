@@ -812,7 +812,7 @@ The architecture may change when explicitly requested, but Android must continue
 
 # 29. Update and Verify the Android Model
 
-The Kotlin recommendation classes are present in the Android project. The Android model asset is older than the current Python export. To use the retrained model:
+The Kotlin recommendation classes are present in the Android project. The Android model asset matches the current Python export. To update it again after a future retraining:
 
 1. Copy `artifacts/recommendation_model.tflite` from the model project to `app/src/main/assets/recommendation_model.tflite` in the Android project.
 2. Keep the existing `feature_metadata.json`; its feature order and preprocessing match the current model contract.
@@ -822,7 +822,7 @@ The Kotlin recommendation classes are present in the Android project. The Androi
 
 # 30. Current Project Status
 
-The Python side is complete: data preparation, 229-feature encoding, user profiles, user-disjoint training and evaluation, LiteRT export, and Keras/LiteRT parity are available in the `shop-mind-model` project. The current exported model has 458 float32 inputs and one float32 score output. The Android project contains Kotlin classes for metadata, feature encoding, profile building, LiteRT inference, and a recommendation repository, plus unit tests. The Android model asset still needs to be updated to the current exported model, then the Android tests and on-device checks need to be run.
+The Python side is complete: data preparation, 229-feature encoding, user profiles, user-disjoint training and evaluation, LiteRT export, and Keras/LiteRT parity are available in the `shop-mind-model` project. The current exported model has 458 float32 inputs and one float32 score output. The Android project contains Kotlin classes for metadata, feature encoding, profile building, LiteRT inference, and a recommendation repository, plus unit tests. The Android model asset matches the current Python export; Android tests and on-device checks still need to be run.
 
 The current `feature_metadata.json` contract matches the Android asset semantically; the model architecture and trained weights changed, but feature order and numeric preprocessing did not.
 
@@ -954,3 +954,4 @@ ViewModel
 Jetpack Compose UI
 
 The Python pipeline is the reference implementation. The Android implementation must reproduce its preprocessing and inference behavior rather than creating a new recommendation algorithm.
+
